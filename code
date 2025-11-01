@@ -1,0 +1,200 @@
+/*
+📁 Full Stack JWT Auth Banking App
+----------------------------------
+Run Steps:
+1️⃣ npm install express mongoose dotenv cors bcryptjs jsonwebtoken concurrently
+2️⃣ cd client && npm install axios react react-dom react-scripts
+3️⃣ Run backend: node server.js
+4️⃣ Run frontend: cd client && npm start
+*/
+
+///////////////////////  .env  ///////////////////////
+PORT=5000
+MONGO_URI=mongodb://127.0.0.1:27017/bank_jwt_auth
+JWT_SECRET=super_secret_key
+JWT_EXPIRES_IN=1h
+
+///////////////////////  server.js  ///////////////////////
+const express = require("express");
+const dotenv = require("dotenv");
+const mongoose = require("mongoose");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const cors = require("cors");
+dotenv.config();
+const app = express();
+app.use(express.json());
+app.use(cors());
+
+// DB connect
+mongoose.connect(process.env.MONGO_URI)
+  .then(() => console.log("✅ MongoDB Connected"))
+  .catch(err => console.log(err));
+
+// USER MODEL
+const userSchema = new mongoose.Schema({
+  name: String,
+  email: { type: String, unique: true },
+  password: String,
+  balance: { type: Number, default: 1000 }
+});
+userSchema.pre("save", async function (next) {
+  if (!this.isModified("password")) return next();
+  this.password = await bcrypt.hash(this.password, 10);
+  next();
+});
+userSchema.methods.comparePassword = async function (pwd) {
+  return await bcrypt.compare(pwd, this.password);
+};
+const User = mongoose.model("User", userSchema);
+
+// AUTH MIDDLEWARE
+const auth = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith("Bearer ")) return res.status(401).json({ msg: "No token" });
+  const token = authHeader.split(" ")[1];
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch {
+    res.status(403).json({ msg: "Invalid token" });
+  }
+};
+
+// ROUTES
+app.post("/api/register", async (req, res) => {
+  try {
+    const { name, email, password } = req.body;
+    if (await User.findOne({ email })) return res.status(400).json({ msg: "User exists" });
+    await User.create({ name, email, password });
+    res.json({ msg: "Registered successfully" });
+  } catch (e) { res.status(500).json({ msg: e.message }); }
+});
+
+app.post("/api/login", async (req, res) => {
+  const { email, password } = req.body;
+  const user = await User.findOne({ email });
+  if (!user || !(await user.comparePassword(password))) return res.status(400).json({ msg: "Invalid credentials" });
+  const token = jwt.sign({ id: user._id, email: user.email }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
+  res.json({ token });
+});
+
+app.get("/api/balance", auth, async (req, res) => {
+  const user = await User.findById(req.user.id);
+  res.json({ name: user.name, balance: user.balance });
+});
+
+app.post("/api/transfer", auth, async (req, res) => {
+  const { toEmail, amount } = req.body;
+  const sender = await User.findById(req.user.id);
+  const receiver = await User.findOne({ email: toEmail });
+  if (!receiver) return res.status(404).json({ msg: "Receiver not found" });
+  if (sender.balance < amount) return res.status(400).json({ msg: "Insufficient funds" });
+  sender.balance -= amount;
+  receiver.balance += amount;
+  await sender.save();
+  await receiver.save();
+  res.json({ msg: "Transfer successful", sender: sender.email, receiver: receiver.email });
+});
+
+app.listen(process.env.PORT, () => console.log("🚀 Server running on port " + process.env.PORT));
+
+///////////////////////  client/src/api.js  ///////////////////////
+import axios from "axios";
+const API = axios.create({ baseURL: "http://localhost:5000/api" });
+API.interceptors.request.use((req) => {
+  const token = localStorage.getItem("token");
+  if (token) req.headers.Authorization = `Bearer ${token}`;
+  return req;
+});
+export default API;
+
+///////////////////////  client/src/App.js  ///////////////////////
+import React, { useState } from "react";
+import Login from "./components/Login";
+import Dashboard from "./components/Dashboard";
+function App() {
+  const [token, setToken] = useState(localStorage.getItem("token"));
+  return (
+    <div style={{ padding: 20 }}>
+      <h1>🏦 Secure Banking (JWT Auth)</h1>
+      {!token ? <Login setToken={setToken} /> : <Dashboard setToken={setToken} />}
+    </div>
+  );
+}
+export default App;
+
+///////////////////////  client/src/components/Login.js  ///////////////////////
+import React, { useState } from "react";
+import API from "../api";
+function Login({ setToken }) {
+  const [isReg, setIsReg] = useState(false);
+  const [form, setForm] = useState({ name: "", email: "", password: "" });
+  const handleChange = (e) => setForm({ ...form, [e.target.name]: e.target.value });
+
+  const submit = async (e) => {
+    e.preventDefault();
+    try {
+      if (isReg) {
+        await API.post("/register", form);
+        alert("Registered! Please log in.");
+        setIsReg(false);
+      } else {
+        const res = await API.post("/login", form);
+        localStorage.setItem("token", res.data.token);
+        setToken(res.data.token);
+      }
+    } catch (err) {
+      alert(err.response?.data?.msg || "Error");
+    }
+  };
+  return (
+    <form onSubmit={submit}>
+      {isReg && <input name="name" placeholder="Name" value={form.name} onChange={handleChange} required />}
+      <input name="email" placeholder="Email" value={form.email} onChange={handleChange} required />
+      <input name="password" type="password" placeholder="Password" value={form.password} onChange={handleChange} required />
+      <button type="submit">{isReg ? "Register" : "Login"}</button>
+      <button type="button" onClick={() => setIsReg(!isReg)}>
+        {isReg ? "Already a user?" : "New user?"}
+      </button>
+    </form>
+  );
+}
+export default Login;
+
+///////////////////////  client/src/components/Dashboard.js  ///////////////////////
+import React, { useEffect, useState } from "react";
+import API from "../api";
+function Dashboard({ setToken }) {
+  const [user, setUser] = useState(null);
+  const [toEmail, setToEmail] = useState("");
+  const [amount, setAmount] = useState(0);
+
+  useEffect(() => { API.get("/balance").then((r) => setUser(r.data)); }, []);
+
+  const transfer = async () => {
+    try {
+      await API.post("/transfer", { toEmail, amount: Number(amount) });
+      alert("Transfer success");
+      const r = await API.get("/balance");
+      setUser(r.data);
+      setToEmail("");
+      setAmount(0);
+    } catch (e) { alert(e.response?.data?.msg || "Error"); }
+  };
+  const logout = () => { localStorage.removeItem("token"); setToken(null); };
+
+  if (!user) return <p>Loading...</p>;
+  return (
+    <div>
+      <h3>Welcome, {user.name}</h3>
+      <p>💰 Balance: ₹{user.balance}</p>
+      <input placeholder="Receiver Email" value={toEmail} onChange={e => setToEmail(e.target.value)} />
+      <input type="number" placeholder="Amount" value={amount} onChange={e => setAmount(e.target.value)} />
+      <button onClick={transfer}>Transfer</button>
+      <button onClick={logout}>Logout</button>
+    </div>
+  );
+}
+export default Dashboard;
